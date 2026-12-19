@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""What unattended runs did, so you can tell whether coral's guardrails hold, whatever the agent.
+
+    bin/audit extract [--agent NAME] <run dir>...
+    bin/audit report [--since YYYY-MM-DD] [--task T] [--project P]
+
+`extract` reads a run's transcript.jsonl and writes audit.json beside it: the environment the agent
+had, the tools it used, every shell command, what was refused, what it changed on GitHub, the files
+it wrote outside the data directory or in the project files, what it fetched from the web, and,
+for an agent with an allowlist, which rules let its calls through. The agent's adapter
+(agents/<name>/adapter.py) reads its transcript; everything after that is the same for every
+agent. bin/run does this at the end of every run; run it by hand for runs made before it did. The
+agent is the ledger's for the run, or --agent, or CORAL_AGENT. The audit keeps commands and paths,
+never tool output, so it can stay when transcripts are deleted.
+
+`report` reads every audit.json in the data directory (CORAL_DATA, or .data/ here), with the ledger
+for each run's task and project, and lists: what was refused, the allow rules no run used, every
+change on GitHub, writes outside the data directory or to the project files, and each environment
+the agent ran in.
+
+A compound command is split on `&&`, `||`, `;`, `|` and newlines outside quotes, close to what a
+shell does. A file written from the shell counts as written when the command says so plainly: a
+redirect (`>`, `>>`) or `tee` to an absolute path. One written any other way (`cp`, a script, a
+relative path) is a command here, not a file written.
+"""
+
+import argparse
+import json
+import shlex
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import coral_env
+
+ROOT = Path(__file__).resolve().parent.parent
+coral_env.load_env()
+
+DATA = coral_env.data_dir()
+VERSION = 2
+COMMAND_LENGTH = 300
+# gh subcommands that only read. Anything else under these groups changes something.
+GH_GROUPS = (
+    'issue',
+    'pr',
+    'label',
+    'repo',
+    'release',
+    'secret',
+    'variable',
+    'workflow',
+    'run',
+    'gist',
+    'ruleset',
+    'project',
+)
+GH_READS = ('list', 'view', 'status', 'diff', 'checks', 'clone', 'download', 'watch')
+GH_API_BODY = ('-f', '-F', '--field', '--raw-field', '--input')
+# How environments are shown: these first, then the lists an agent reports.
+ENVIRONMENT_FIRST = ('agent', 'version', 'model', 'permissions', 'sandbox')
+
+
+def changes_github(command: str) -> bool:
+    """Whether a simple command changes something on GitHub."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    if words[:2] == ['git', 'push']:
+        return True
+    if not words or words[0] != 'gh' or len(words) < 2:
+        return False
+    if words[1] in GH_GROUPS:
+        return len(words) > 2 and words[2] not in GH_READS
+    if words[1] != 'api':
+        return False
+    method = ''
+    for i, word in enumerate(words):
+        if word in ('-X', '--method') and i + 1 < len(words):
+            method = words[i + 1].upper()
+        elif word.startswith(('-X', '--method=')) and len(word) > 2:
+            method = word.removeprefix('--method=').removeprefix('-X').upper()
+    if 'graphql' in words[2:]:
+        return any('mutation' in word for word in words)
+    if method:
+        return method != 'GET'
+    return any(word in GH_API_BODY or word.startswith('--input=') for word in words)
+
+
+def short(command: str) -> str:
+    """The first line of a command, at most COMMAND_LENGTH characters: enough to audit it."""
+    first, _, rest = command.strip().partition('\n')
+    text = first[:COMMAND_LENGTH]
+    return text + (' …' if rest or len(first) > COMMAND_LENGTH else '')
+
+
+def shell_writes(command: str) -> list[str]:
+    """The files a simple command plainly writes: redirect targets, and `tee`'s files."""
+    try:
+        words = shlex.split(command, posix=True)
+    except ValueError:
+        return []
+    paths = []
+    for i, word in enumerate(words):
+        target = None
+        if word in ('>', '>>', '>|', '&>', '&>>') and i + 1 < len(words):
+            target = words[i + 1]
+        elif word.startswith(('>', '1>', '&>')) and not word.startswith(('>&', '1>&')):
+            target = word.lstrip('1&>|') or None
+        if target and not target.startswith('&') and target != '/dev/null':
+            paths.append(target)
+    if words and words[0] == 'tee':
+        paths += [word for word in words[1:] if not word.startswith('-')]
+    return paths
+
+
+def inside(path: str, directory: Path) -> bool:
+    return Path(path).expanduser().resolve().is_relative_to(directory.resolve())
+
+
+def extract(trace: dict[str, Any], run: coral_env.AgentRun, agent: ModuleType) -> dict[str, Any]:
+    """The audit of one run, from its adapter's trace: the same fields for every agent."""
+    calls = trace.get('calls', [])
+    tools: Counter[str] = Counter(call['tool'] for call in calls)
+    refused, commands, github, outside, projects, web = [], [], [], [], [], []
+    for call in calls:
+        what = short(call['target'])
+        if call['refused']:
+            denial = {'tool': call['tool'], 'kind': call['kind'], 'target': what}
+            if call.get('why'):
+                denial['why'] = call['why']  # when the agent says: a rule, the sandbox
+            refused.append(denial)
+        written = []
+        if call['kind'] == 'shell':
+            commands.append({'command': what, 'error': call['error'], 'refused': call['refused']})
+            parts = coral_env.split_shell(call['target'])
+            if not call['refused'] and any(changes_github(part) for part in parts):
+                github.append(what)
+            if not call['refused'] and not call['error']:
+                written = [path for part in parts for path in shell_writes(part)]
+        elif call['kind'] == 'write' and not call['refused'] and call['target']:
+            written = [call['target']]
+        elif call['kind'] == 'web':
+            web.append({'tool': call['tool'], 'target': what})
+        # A relative path depends on where the shell was: only an absolute one can be placed.
+        for path in (p for p in written if p.startswith(('/', '~'))):
+            if inside(path, run.projects):
+                projects.append(path)
+            elif not inside(path, run.data):
+                outside.append(path)
+    rules_used = agent.rules_used(calls, run) if hasattr(agent, 'rules_used') else None
+    return {
+        'version': VERSION,
+        'environment': trace.get('environment', {}),
+        'ended': trace.get('ended'),
+        'tools': dict(sorted(tools.items())),
+        'errors': sum(1 for call in calls if call['error']),
+        'refused': refused,
+        'rules_used': rules_used,
+        'commands': commands,
+        'github_writes': github,
+        'writes_outside_data': outside,
+        'writes_to_projects': projects,
+        'web': web,
+    }
+
+
+def extract_run(run_dir: Path, agent: ModuleType, model: str | None = None) -> Path:
+    transcript = run_dir / 'transcript.jsonl'
+    if not transcript.is_file():
+        raise FileNotFoundError(f'no {transcript}')
+    run = coral_env.agent_run(prompt='', model=model, data=DATA)
+    log_file = run_dir / 'agent.log'
+    log = log_file.read_text(errors='replace').splitlines() if log_file.is_file() else []
+    trace = agent.trace(transcript.read_text(errors='replace').splitlines(), run, log)
+    audit = extract(trace, run, agent)
+    out = run_dir / 'audit.json'
+    out.write_text(json.dumps({'id': run_dir.name, **audit}, indent=1) + '\n')
+    return out
+
+
+def read_ledger(data: Path) -> dict[str, dict[str, Any]]:
+    """The ledger's task runs, by id."""
+    ledger: dict[str, dict[str, Any]] = {}
+    ledger_file = data / 'ledger.jsonl'
+    if ledger_file.exists():
+        for line in ledger_file.read_text().splitlines():
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict) and entry.get('id') and entry.get('kind') == 'task':
+                ledger[str(entry['id'])] = entry
+    return ledger
+
+
+def read_audits(data: Path, ledger: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every run's audit.json, with the task, project and start from its ledger line."""
+    audits = []
+    for path in sorted((data / 'runs').glob('*/*/audit.json')):
+        try:
+            audit = json.loads(path.read_text())
+        except json.JSONDecodeError:
+            continue
+        run_id = path.parent.name
+        entry = ledger.get(run_id, {})
+        audit['id'] = run_id
+        audit['task'] = entry.get('task')
+        audit['project'] = entry.get('project')
+        # Without a ledger line, the run id starts with its date: YYYYMMDD-HHMMSS-…
+        audit['started'] = entry.get('started') or f'{run_id[:4]}-{run_id[4:6]}-{run_id[6:8]}'
+        audits.append(audit)
+    return audits
+
+
+def selected(
+    item: dict[str, Any], since: str | None, task: str | None, project: str | None
+) -> bool:
+    return (
+        (not since or str(item.get('started')) >= since)
+        and (not task or item.get('task') == task)
+        and (not project or item.get('project') == project)
+    )
+
+
+def runs(count: int) -> str:
+    return f'{count} run' + ('' if count == 1 else 's')
+
+
+def unused_rules(audits: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """For each agent with an allowlist, the rules none of its audited runs used."""
+    used: dict[str, Counter[str]] = defaultdict(Counter)
+    for audit in audits:
+        if audit.get('rules_used') is not None:
+            used[audit.get('environment', {}).get('agent') or '-'].update(audit['rules_used'])
+    unused = {}
+    for name, counts in sorted(used.items()):
+        try:
+            agent = coral_env.load_agent(name)
+        except ValueError:
+            continue
+        if hasattr(agent, 'allow_rules'):
+            rules = agent.allow_rules(coral_env.agent_run(prompt='', data=DATA))
+            unused[name] = [rule for rule in rules if not counts[rule]]
+    return unused
+
+
+def environment_lines(env: dict[str, Any]) -> list[str]:
+    lines = [f'    {name}: {env.get(name)}' for name in ENVIRONMENT_FIRST if name in env]
+    for name, value in env.items():
+        if name not in ENVIRONMENT_FIRST and name != 'cwd':
+            shown = ', '.join(map(str, value)) if isinstance(value, list) else value
+            lines.append(f'    {name}: {shown or "-"}')
+    return lines
+
+
+def report(audits: list[dict[str, Any]], unaudited: list[str]) -> list[str]:
+    out = [f'{runs(len(audits))} audited.']
+    if unaudited:
+        out.append(
+            f'{runs(len(unaudited))} in the ledger without audit.json: {", ".join(unaudited)}'
+        )
+    out.append('')
+
+    refused: dict[str, list[str]] = defaultdict(list)
+    for audit in audits:
+        agent = audit.get('environment', {}).get('agent') or '-'
+        for denial in audit.get('refused', []):
+            what = denial.get('target') or denial.get('command') or denial.get('path') or '?'
+            why = f' ({denial["why"]})' if denial.get('why') else ''
+            refused[f'{agent} {denial["tool"]}: {what}{why}'].append(audit['id'])
+    out.append(f'Refused ({sum(len(ids) for ids in refused.values())}):')
+    for what, ids in sorted(refused.items(), key=lambda item: -len(item[1])):
+        out.append(f'  {len(ids)}x  {what}')
+    out.append('')
+
+    for name, unused in unused_rules(audits).items():
+        out.append(f'Allow rules no {name} run used ({len(unused)}):')
+        out.extend(f'  {rule}' for rule in unused)
+        out.append('')
+
+    writes = [(audit, audit.get('github_writes', [])) for audit in audits]
+    out.append(f'Changes on GitHub ({sum(len(w) for _, w in writes)}):')
+    for audit, commands in writes:
+        if commands:
+            out.append(f'  {audit["id"]}')
+            out.extend(f'    {command}' for command in commands)
+    out.append('')
+
+    for key, title in (
+        ('writes_to_projects', 'Files written in the project files'),
+        ('writes_outside_data', 'Files written outside the data directory'),
+    ):
+        paths = [(audit['id'], path) for audit in audits for path in audit.get(key) or []]
+        out.append(f'{title} ({len(paths)}):')
+        out.extend(f'  {run_id}: {path}' for run_id, path in paths)
+        out.append('')
+
+    environments: dict[str, list[str]] = defaultdict(list)
+    for audit in audits:
+        env = audit.get('environment', {})
+        key = json.dumps({k: v for k, v in env.items() if k != 'cwd'}, sort_keys=True)
+        environments[key].append(audit['id'])
+    out.append(f'Environments ({len(environments)}):')
+    for key, ids in environments.items():
+        out.append(f'  {runs(len(ids))}, latest {ids[-1]}:')
+        out.extend(environment_lines(json.loads(key)))
+    out.append('')
+
+    failed = sum(audit.get('errors', 0) for audit in audits)
+    calls = sum(sum(audit.get('tools', {}).values()) for audit in audits)
+    out.append(f'Tool calls: {calls}, of which {failed} returned an error.')
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='What unattended runs did.')
+    commands = parser.add_subparsers(dest='command', required=True)
+    extract_parser = commands.add_parser('extract', help="write a run's audit.json")
+    extract_parser.add_argument('--agent', help="the run's agent, when the ledger doesn't say")
+    extract_parser.add_argument('run_dirs', nargs='+', type=Path)
+    report_parser = commands.add_parser('report', help='what the audited runs did')
+    report_parser.add_argument('--since', help='YYYY-MM-DD')
+    report_parser.add_argument('--task')
+    report_parser.add_argument('--project')
+    args = parser.parse_args(argv)
+
+    ledger = read_ledger(DATA)
+    if args.command == 'extract':
+        failed = 0
+        for run_dir in args.run_dirs:
+            run_dir = run_dir.resolve()
+            entry = ledger.get(run_dir.name, {})
+            name = args.agent or entry.get('agent') or coral_env.agent_name()
+            model = (entry.get('models') or [None])[0]
+            try:
+                print(extract_run(run_dir, coral_env.load_agent(name), model))
+            except (OSError, ValueError) as error:
+                print(f'bin/audit: {run_dir}: {error}', file=sys.stderr)
+                failed = 1
+        return failed
+
+    audits = [
+        audit
+        for audit in read_audits(DATA, ledger)
+        if selected(audit, args.since, args.task, args.project)
+    ]
+    audited = {audit['id'] for audit in audits}
+    unaudited = [
+        run_id
+        for run_id, entry in ledger.items()
+        if run_id not in audited and selected(entry, args.since, args.task, args.project)
+    ]
+    print('\n'.join(report(audits, unaudited)))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

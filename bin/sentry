@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Read a project's errors from Sentry, without the token or personal data reaching the agent.
+
+    bin/sentry issues <org> <project> --environment ENV [--days N] [--limit N] [-o FILE]
+    bin/sentry issue  <org> <short id> [--environment ENV] [-o FILE]
+    bin/sentry event  <org> <short id> [--environment ENV] [-o FILE]
+
+A guard, not a shortcut: it is how coral keeps two rules (AGENTS.md). The token is read here,
+from ~/.config/coral/sentry.toml, so it is never in the agent's session:
+
+    [example-org]
+    token_command = 'secret-tool lookup service sentry'   # prints the token
+    # or: token_file = '~/.config/coral/sentry-example-org.token'
+    url = 'https://sentry.io'                              # optional; for self-hosted Sentry
+
+The token needs only the event:read scope. Everything is read; nothing is changed in Sentry.
+
+What it returns is cut down to what explains an error: the exception, the project's own stack
+frames, the release and a few tags. Email addresses, IP addresses and long numbers are masked in
+the text kept. User, request, cookie, header and context data are never returned. That is a best
+effort, not a guarantee: the tasks still keep personal data out of GitHub.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+CONFIG = Path.home() / '.config' / 'coral' / 'sentry.toml'
+TEXT_LIMIT = 500
+KEPT_TAGS = ('release', 'environment', 'transaction', 'server_name', 'level', 'handled')
+EMAIL = re.compile(r'[\w.+-]+@[\w-]+\.[\w.-]+')
+IPV4 = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+LONG_NUMBER = re.compile(r'\b\d{6,}\b')
+NEXT_LINK = re.compile(r'<([^>]+)>;\s*rel="next";\s*results="true"')
+SLUG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+
+Fetch = Callable[[str], tuple[Any, str]]  # url -> (parsed JSON, Link header)
+
+
+class SentryError(Exception):
+    pass
+
+
+def scrub(text: str | None, limit: int = TEXT_LIMIT) -> str | None:
+    if text is None:
+        return None
+    text = EMAIL.sub('<email>', str(text))
+    text = IPV4.sub('<ip>', text)
+    text = LONG_NUMBER.sub('<number>', text)
+    return text[:limit]
+
+
+def issue_summary(issue: dict[str, Any]) -> dict[str, Any]:
+    metadata = issue.get('metadata') or {}
+    lifetime = issue.get('lifetime') or {}
+    return {
+        'id': str(issue['id']),
+        'short_id': issue.get('shortId'),
+        'title': scrub(issue.get('title')),
+        'culprit': scrub(issue.get('culprit')),
+        'level': issue.get('level'),
+        'category': issue.get('issueCategory') or 'error',
+        'type': issue.get('issueType'),
+        'exception_type': metadata.get('type'),
+        'events': int(issue.get('count') or 0),
+        'users': int(issue.get('userCount') or 0),
+        'lifetime_events': int(lifetime['count']) if lifetime.get('count') is not None else None,
+        'lifetime_users': lifetime.get('userCount'),
+        'first_seen': issue.get('firstSeen'),
+        'last_seen': issue.get('lastSeen'),
+        'permalink': issue.get('permalink'),
+    }
+
+
+def issue_detail(issue: dict[str, Any]) -> dict[str, Any]:
+    """An issue from the detail endpoint, whose counts are for its whole life."""
+    first, last = issue.get('firstRelease') or {}, issue.get('lastRelease') or {}
+    summary = issue_summary(issue)
+    return {
+        **summary,
+        'lifetime_events': summary['events'],
+        'lifetime_users': summary['users'],
+        'status': issue.get('status'),
+        'substatus': issue.get('substatus'),
+        'first_release': first.get('version'),
+        'last_release': last.get('version'),
+    }
+
+
+def _context_line(frame: dict[str, Any]) -> str | None:
+    for number, code in frame.get('context') or []:
+        if number == frame.get('lineNo'):
+            return code
+    return None
+
+
+def _first(value: Any) -> str | None:
+    if isinstance(value, list):
+        return str(value[0]) if value else None
+    return None if value is None else str(value)
+
+
+def event_summary(event: dict[str, Any]) -> dict[str, Any]:
+    """An event cut down to what explains the error: no user, request or context data."""
+    tags = {t['key']: t.get('value') for t in event.get('tags') or [] if t.get('key') in KEPT_TAGS}
+    exceptions = []
+    for entry in event.get('entries') or []:
+        if entry.get('type') != 'exception':
+            continue
+        for value in (entry.get('data') or {}).get('values') or []:
+            frames = (value.get('stacktrace') or {}).get('frames') or []
+            exceptions.append(
+                {
+                    'type': value.get('type'),
+                    'value': scrub(value.get('value')),
+                    'frames': [
+                        {
+                            'file': frame.get('filename') or frame.get('absPath'),
+                            'function': frame.get('function'),
+                            'line': frame.get('lineNo'),
+                            'code': scrub(_context_line(frame), 200),
+                        }
+                        for frame in frames
+                        if frame.get('inApp')
+                    ][-15:],
+                }
+            )
+    occurrence = event.get('occurrence') or None
+    performance = None
+    if occurrence:
+        data = occurrence.get('evidenceData') or {}
+        performance = {
+            'type': occurrence.get('type'),
+            'transaction': data.get('transactionName'),
+            'repeated': data.get('numberRepeatingSpans'),
+            'parent': scrub(_first(data.get('parentSpan')), 300),
+            'evidence': [
+                {'name': item.get('name'), 'value': scrub(item.get('value'), 1500)}
+                for item in occurrence.get('evidenceDisplay') or []
+            ],
+        }
+    return {
+        'event_id': event.get('eventID') or event.get('id'),
+        'date': event.get('dateCreated'),
+        'release': (event.get('release') or {}).get('version') or tags.get('release'),
+        'tags': tags,
+        'message': scrub(event.get('message') or None),
+        'exceptions': exceptions,
+        'performance': performance,
+    }
+
+
+class Client:
+    def __init__(self, url: str, org: str, fetch: Fetch):
+        if not SLUG.match(org):
+            raise SentryError(f'not an organisation slug: {org!r}')
+        self.base = url.rstrip('/') + '/api/0'
+        self.org = org
+        self._fetch = fetch
+
+    def _get(self, path: str, **params: str | None) -> tuple[Any, str]:
+        query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+        return self._fetch(f'{self.base}{path}' + (f'?{query}' if query else ''))
+
+    def issues(self, project: str, environment: str, days: int, limit: int) -> list[dict]:
+        """Unresolved issues seen in `environment` in the last `days`, most frequent first. The
+        organisation's endpoint counts only the period's events; the project's counts all."""
+        if not SLUG.match(project):
+            raise SentryError(f'not a project slug: {project!r}')
+        found: list[dict[str, Any]] = []
+        data, link = self._get(
+            f'/organizations/{self.org}/issues/',
+            query=f'is:unresolved project:{project}',
+            environment=environment,
+            statsPeriod=f'{days}d',
+            sort='freq',
+            limit='100',
+        )
+        while True:
+            found.extend(issue_summary(issue) for issue in data)
+            following = NEXT_LINK.search(link or '')
+            if not following or len(found) >= limit:
+                return found[:limit]
+            if not following.group(1).startswith(self.base):
+                raise SentryError('Sentry sent a next page on another host')
+            data, link = self._fetch(following.group(1))
+
+    def issue_id(self, short_id: str) -> str:
+        if not SLUG.match(short_id):
+            raise SentryError(f'not an issue short id: {short_id!r}')
+        if short_id.isdigit():
+            return short_id
+        data, _ = self._get(f'/organizations/{self.org}/shortids/{short_id}/')
+        return str(data['groupId'])
+
+    def issue(self, short_id: str, environment: str | None) -> dict[str, Any]:
+        data, _ = self._get(
+            f'/organizations/{self.org}/issues/{self.issue_id(short_id)}/',
+            environment=environment,
+        )
+        return issue_detail(data)
+
+    def event(self, short_id: str, environment: str | None) -> dict[str, Any]:
+        data, _ = self._get(
+            f'/organizations/{self.org}/issues/{self.issue_id(short_id)}/events/latest/',
+            environment=environment,
+        )
+        return event_summary(data)
+
+
+def settings(org: str, config: Path = CONFIG) -> dict[str, Any]:
+    try:
+        orgs = tomllib.loads(config.read_text())
+    except FileNotFoundError as exc:
+        raise SentryError(f'no {config}: set up a token for {org} (README, "Sentry")') from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise SentryError(f'{config}: {exc}') from exc
+    if not isinstance(orgs.get(org), dict):
+        raise SentryError(f'no [{org}] in {config}: set up a token for it (README, "Sentry")')
+    return orgs[org]
+
+
+def token(org_settings: dict[str, Any]) -> str:
+    if org_settings.get('token_command'):
+        done = subprocess.run(
+            org_settings['token_command'], shell=True, capture_output=True, text=True, check=False
+        )
+        value = done.stdout.strip() if done.returncode == 0 else ''
+    elif org_settings.get('token_file'):
+        try:
+            value = Path(org_settings['token_file']).expanduser().read_text().strip()
+        except OSError:
+            value = ''
+    else:
+        raise SentryError('the organisation has no token_command or token_file')
+    if not value:
+        raise SentryError('could not read the Sentry token (its command or file gave nothing)')
+    return value
+
+
+def http_fetch(secret: str) -> Fetch:
+    def fetch(url: str) -> tuple[Any, str]:
+        request = urllib.request.Request(
+            url,
+            headers={
+                'Authorization': f'Bearer {secret}',
+                'User-Agent': 'coral',
+                'Accept': 'application/json',
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response), response.headers.get('Link', '')
+        except urllib.error.HTTPError as exc:
+            raise SentryError(f'Sentry answered {exc.code} for {url.split("?")[0]}') from exc
+        except urllib.error.URLError as exc:
+            raise SentryError(f'could not reach Sentry: {exc.reason}') from exc
+
+    return fetch
+
+
+def main(argv: list[str] | None = None, fetch: Fetch | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Read errors from Sentry, without personal data.')
+    commands = parser.add_subparsers(dest='command', required=True)
+    issues = commands.add_parser('issues', help='unresolved issues in one environment')
+    issues.add_argument('org')
+    issues.add_argument('project')
+    issues.add_argument('--environment', required=True)
+    issues.add_argument('--days', type=int, default=14)
+    issues.add_argument('--limit', type=int, default=300)
+    for name, text in (('issue', "an issue's detail"), ('event', "an issue's latest event")):
+        one = commands.add_parser(name, help=text)
+        one.add_argument('org')
+        one.add_argument('short_id')
+        one.add_argument('--environment')
+    for command in commands.choices.values():
+        command.add_argument('-o', '--output', type=Path, help='write here, not to stdout')
+    args = parser.parse_args(argv)
+
+    try:
+        if fetch is None:
+            org_settings = settings(args.org)
+            url = org_settings.get('url', 'https://sentry.io')
+            fetch = http_fetch(token(org_settings))
+        else:
+            url = 'https://sentry.io'
+        client = Client(url, args.org, fetch)
+        if args.command == 'issues':
+            if not 1 <= args.days <= 90:
+                raise SentryError('--days is from 1 to 90')
+            data: Any = client.issues(args.project, args.environment, args.days, args.limit)
+        elif args.command == 'issue':
+            data = client.issue(args.short_id, args.environment)
+        else:
+            data = client.event(args.short_id, args.environment)
+    except SentryError as exc:
+        print(f'bin/sentry: {exc}', file=sys.stderr)
+        return 1
+    text = json.dumps(data, indent=2) + '\n'
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

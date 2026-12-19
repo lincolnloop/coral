@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Run every task in <projects>/schedule.toml whose time has come and that hasn't run since.
+
+    bin/run-due [--dry-run] [--schedule FILE]
+
+Meant to be run every 15 minutes or so, by cron, a systemd timer, launchd or a long-running agent
+(docs/running.md). For each entry, it finds the latest time the schedule says it should have run,
+and runs it with bin/run if the ledger has no run of that task for that project since then. A run
+missed while the machine was off runs once, not once for every time it missed. Due runs go one at
+a time, oldest first; a second bin/run-due started while one is working exits at once. The
+schedule is in CORAL_PROJECTS (default: projects/ in this directory), with the project files; the
+ledger and the lock are in CORAL_DATA (default: .data/ in this directory).
+"""
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import coral_env
+
+ROOT = Path(__file__).resolve().parent.parent
+coral_env.load_env()
+
+
+DATA = coral_env.data_dir()
+PROJECTS = coral_env.projects_dir()
+DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+
+
+class ScheduleError(ValueError):
+    pass
+
+
+def _clock(text: str) -> dt.time:
+    try:
+        hours, minutes = text.split(':')
+        return dt.time(int(hours), int(minutes))
+    except ValueError as exc:
+        raise ScheduleError(f'not a time (HH:MM): {text!r}') from exc
+
+
+def latest_slot(when: str, now: dt.datetime) -> dt.datetime:
+    """The latest time at or before `now` that `when` says a task should run. `now` is aware; the
+    schedule is in its time zone."""
+    words = when.lower().split()
+    if len(words) == 2 and words[0] in ('daily', 'weekdays', *DAYS):
+        kind, clock = words[0], _clock(words[1])
+        day = 1
+    elif len(words) == 3 and words[0] == 'monthly':
+        kind, clock = 'monthly', _clock(words[2])
+        if not words[1].isdigit() or not 1 <= int(words[1]) <= 28:
+            raise ScheduleError(f'monthly takes a day from 1 to 28: {when!r}')
+        day = int(words[1])
+    else:
+        raise ScheduleError(f'not a schedule: {when!r}')
+
+    if kind == 'monthly':
+        slot = now.replace(day=day, hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+        if slot > now:
+            previous = (slot.replace(day=1) - dt.timedelta(days=1)).replace(day=day)
+            slot = previous
+        return slot
+
+    candidate = now.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+    if candidate > now:
+        candidate -= dt.timedelta(days=1)
+    for _ in range(8):
+        weekday = candidate.weekday()
+        if (
+            kind == 'daily'
+            or (kind == 'weekdays' and weekday < 5)
+            or (kind in DAYS and DAYS.index(kind) == weekday)
+        ):
+            return candidate
+        candidate -= dt.timedelta(days=1)
+    raise ScheduleError(f'no time found for {when!r}')  # unreachable
+
+
+def read_schedule(path: Path) -> list[dict[str, Any]]:
+    try:
+        entries = tomllib.loads(path.read_text()).get('run', [])
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ScheduleError(f'{path.name}: {exc}') from exc
+    for number, entry in enumerate(entries, 1):
+        missing = [key for key in ('project', 'task', 'when') if not entry.get(key)]
+        if missing:
+            raise ScheduleError(f'{path.name}: entry {number} has no {", ".join(missing)}')
+    return entries
+
+
+def last_runs(ledger: Path) -> dict[tuple[str, str], dt.datetime]:
+    """When each (task, project) last started, from the ledger."""
+    latest: dict[tuple[str, str], dt.datetime] = {}
+    if not ledger.exists():
+        return latest
+    for line in ledger.read_text().splitlines():
+        try:
+            entry = json.loads(line)
+            key = (entry['task'], entry['project'])
+            started = dt.datetime.fromisoformat(entry['started'])
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            continue
+        if entry.get('kind') == 'task' and (key not in latest or started > latest[key]):
+            latest[key] = started
+    return latest
+
+
+def due(
+    entries: list[dict[str, Any]], runs: dict[tuple[str, str], dt.datetime], now: dt.datetime
+) -> list[tuple[dt.datetime, dict[str, Any]]]:
+    """The entries due now, with the time each was due, oldest first."""
+    found = []
+    for entry in entries:
+        if entry.get('enabled', True) is False:
+            continue
+        slot = latest_slot(entry['when'], now)
+        last = runs.get((entry['task'], entry['project']))
+        if last is None or last < slot:
+            found.append((slot, entry))
+    return sorted(found, key=lambda item: item[0])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Run the tasks that are due.')
+    parser.add_argument('--dry-run', action='store_true', help='list what is due, run nothing')
+    parser.add_argument('--schedule', type=Path, default=PROJECTS / 'schedule.toml')
+    args = parser.parse_args(argv)
+
+    try:
+        entries = read_schedule(args.schedule)
+        now = dt.datetime.now().astimezone()
+        todo = due(entries, last_runs(DATA / 'ledger.jsonl'), now)
+    except ScheduleError as exc:
+        print(f'bin/run-due: {exc}', file=sys.stderr)
+        return 2
+    if args.dry_run:
+        for slot, entry in todo:
+            print(f'{slot:%Y-%m-%d %H:%M}  {entry["task"]}  {entry["project"]}')
+        return 0
+
+    (DATA / 'locks').mkdir(parents=True, exist_ok=True)
+    lock = (DATA / 'locks' / 'run-due.lock').open('w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    failed = 0
+    for _, entry in todo:
+        command = [str(ROOT / 'bin' / 'run'), entry['task'], entry['project']]
+        if entry.get('note'):
+            command += ['--note', entry['note']]
+        failed += subprocess.run(command, cwd=ROOT, check=False).returncode == 1
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

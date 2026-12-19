@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Run one coral task for one project, unattended, and record it.
+
+    bin/run <task> <project> [--note TEXT] [--agent NAME] [--model MODEL] [--timeout MINUTES]
+            [--dry-run]
+
+Makes the run's directory, <data>/runs/<YYYY-MM>/<run id>/, starts the agent (CORAL_AGENT, by
+default Claude Code) unattended, with a short prompt that points at AGENTS.md, the project file
+and the task, and saves its transcript there. The agent's adapter, agents/<name>/adapter.py, says
+how to start it with coral's permissions, and how to read its transcript. When the agent ends,
+bin/run reads the status and links from the summary the agent wrote, and the cost, tokens, turns
+and time from the transcript, and appends one line to <data>/ledger.jsonl. Then bin/audit writes
+the run's audit.json: what the agent did, for checking the guardrails held.
+Runs for one project never overlap: a second one is refused while the first holds the lock.
+
+Exit status: 0 when the run ended done, nothing-to-do or needs-person; 1 when it failed; 2 for a
+usage error; 75 when another run for the project holds the lock.
+
+Environment, or .env in this directory (.env.example lists them; the environment wins):
+  CORAL_PROJECTS where the project files are (default: projects/ in this directory). The agent
+                 may read them, never change them.
+  CORAL_DATA     where the runs, the ledger and the projects' clones are kept (default: .data/ in
+                 this directory)
+  CORAL_AGENT    the agent: one of agents/ (default: claude)
+  CORAL_AGENT_COMMAND  the agent's command, when it isn't the usual one on the PATH
+  CORAL_AGENT_ARGS     more arguments for the agent, after coral's own
+  CORAL_MODEL    the model to use, unless --model gives one
+  CORAL_NOTIFY   a command run, with a one-line message as its last argument, when a run fails
+                 or needs a person (e.g. 'notify-send coral')
+  CORAL_POST_RUN a command run after every run, once its ledger line is written, with that line
+                 on its standard input and CORAL_RUN_DIR set to the run directory's full path.
+                 For anything coral doesn't do itself: a journal, a chat message, a backup. It
+                 can't change the run: when it fails, bin/run says so and carries on.
+
+When ~/.config/coral/gh exists, the agent's `gh` uses the login kept there (GH_CONFIG_DIR), so
+it can be a token with less access than your own (docs/boundaries.md).
+"""
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import coral_env
+
+ROOT = Path(__file__).resolve().parent.parent
+coral_env.load_env()
+
+
+DATA = coral_env.data_dir()
+PROJECTS = coral_env.projects_dir()
+STATUSES = ('done', 'nothing-to-do', 'needs-person', 'failed')
+OK, FAILED, USAGE, LOCKED = 0, 1, 2, 75
+AUDIT_TIMEOUT = 120  # seconds
+POST_RUN_TIMEOUT = 300  # seconds: the project's lock is held until the hook ends
+
+PROMPT = """\
+You are running a coral task, unattended: nobody is there to answer questions.
+
+- Task: {task_file}
+- Project: {project_file}
+- Run directory: {run_dir}
+- Data directory: {data}
+- Coral directory: {root}
+{note}
+Read {root}/AGENTS.md first: its rules hold for every run. Then read the project file and the
+task, and do the task. Finish, on every path, by writing summary.md in the run directory, as
+AGENTS.md says.
+"""
+
+
+def read_summary(text: str) -> dict[str, Any]:
+    """The `key: value` lines at the top of a summary, up to the first blank line or the first
+    line that isn't one. `links` is split into a list."""
+    header: dict[str, Any] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition(':')
+        key = key.strip().lower()
+        if not line.strip() or not sep or not key.isalpha():
+            break
+        header[key] = value.strip()
+    header['links'] = header.get('links', '').replace(',', ' ').split()
+    return header
+
+
+def outcome(
+    summary: dict[str, Any] | None, exit_code: int | None, agent_error: bool = False
+) -> tuple[str, str | None]:
+    """The run's status, and why it failed when the agent didn't say."""
+    if exit_code is None:
+        return 'failed', 'timed out'
+    if summary is None:
+        return 'failed', f'no summary.md (agent exited {exit_code})'
+    status = summary.get('status', '')
+    if status not in STATUSES:
+        return 'failed', f'summary.md has no valid status line ({status!r})'
+    if exit_code != 0 or agent_error:
+        return 'failed', f'agent exited {exit_code}'
+    return status, None
+
+
+def coral_version() -> str | None:
+    """The commit of the instructions the run used, with `+` when they had local changes."""
+    try:
+        sha = subprocess.run(
+            ['git', '-C', str(ROOT), 'rev-parse', '--short', 'HEAD'],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        dirty = subprocess.run(
+            [
+                'git',
+                '-C',
+                str(ROOT),
+                'status',
+                '--porcelain',
+                '--',
+                'AGENTS.md',
+                'tasks',
+                'guides',
+                'projects',
+                'bin',
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return sha + ('+' if dirty else '')
+
+
+def append_ledger(entry: dict[str, Any], ledger: Path) -> None:
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open('a') as out:
+        out.write(json.dumps(entry) + '\n')
+
+
+def notify(message: str) -> None:
+    command = os.environ.get('CORAL_NOTIFY')
+    if not command:
+        return
+    try:
+        subprocess.run([*coral_env.split_command(command), message], check=False)
+    except (OSError, ValueError) as error:
+        print(f'bin/run: CORAL_NOTIFY failed: {error}', file=sys.stderr)
+
+
+def audit(run_dir: Path, agent: str) -> None:
+    """Write the run's audit.json with bin/audit. The run is recorded already, so an audit that
+    fails is reported, never raised: `bin/audit extract` can make it later."""
+    command = [
+        sys.executable,
+        str(ROOT / 'bin' / 'audit'),
+        'extract',
+        '--agent',
+        agent,
+        str(run_dir),
+    ]
+    try:
+        code = subprocess.run(
+            command,
+            cwd=ROOT,
+            env=os.environ | {'CORAL_DATA': str(DATA)},
+            stdout=subprocess.DEVNULL,
+            timeout=AUDIT_TIMEOUT,
+            check=False,
+        ).returncode
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f'bin/run: no audit.json: {error}', file=sys.stderr)
+        return
+    if code != 0:
+        print(f'bin/run: no audit.json: bin/audit exited {code}', file=sys.stderr)
+
+
+def post_run(entry: dict[str, Any], run_dir: Path) -> None:
+    """Hand the ledger line to CORAL_POST_RUN. Whatever the hook does, the run is already
+    recorded, so a hook that fails is reported, never raised."""
+    command = os.environ.get('CORAL_POST_RUN')
+    if not command:
+        return
+    try:
+        code = subprocess.run(
+            coral_env.split_command(command),
+            cwd=ROOT,
+            env=os.environ | {'CORAL_RUN_DIR': str(run_dir)},
+            input=json.dumps(entry) + '\n',
+            text=True,
+            timeout=POST_RUN_TIMEOUT,
+            check=False,
+        ).returncode
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f'bin/run: CORAL_POST_RUN failed: {error}', file=sys.stderr)
+        return
+    if code != 0:
+        print(f'bin/run: CORAL_POST_RUN exited {code}', file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Run one coral task for one project.')
+    parser.add_argument('task', help='a file in tasks/, without .md')
+    parser.add_argument('project', help='a file in CORAL_PROJECTS, without .md')
+    parser.add_argument('--note', help='a note for the agent, e.g. the brief for an investigation')
+    parser.add_argument('--agent', default=coral_env.agent_name(), help='one of agents/')
+    parser.add_argument('--model', default=os.environ.get('CORAL_MODEL'))
+    parser.add_argument('--timeout', type=int, default=120, help='minutes (default 120)')
+    parser.add_argument('--dry-run', action='store_true', help='print what would run, and stop')
+    args = parser.parse_args(argv)
+
+    try:
+        agent = coral_env.load_agent(args.agent)
+    except ValueError as error:
+        print(f'bin/run: {error}', file=sys.stderr)
+        return USAGE
+    task_file = ROOT / 'tasks' / f'{args.task}.md'
+    project_file = PROJECTS / f'{args.project}.md'
+    for path in (task_file, project_file):
+        if not path.is_file():
+            print(f'bin/run: no {path}', file=sys.stderr)
+            return USAGE
+
+    started = dt.datetime.now().astimezone()
+    run_id = f'{started:%Y%m%d-%H%M%S}-{args.task}-{args.project}'
+    run_dir = DATA / 'runs' / f'{started:%Y-%m}' / run_id
+    note = f'- Note from whoever started the run: {args.note}\n' if args.note else ''
+    prompt = PROMPT.format(
+        task_file=task_file,
+        project_file=project_file,
+        run_dir=run_dir,
+        data=DATA,
+        root=ROOT,
+        note=note,
+    )
+    agent_run = coral_env.agent_run(prompt, args.model, DATA, PROJECTS)
+    try:
+        launch = agent.launch(agent_run)
+    except ValueError as error:
+        print(f'bin/run: {error}', file=sys.stderr)
+        return USAGE
+    if args.dry_run:
+        print(f'agent: {agent.NAME}, in {launch.cwd}\nrun directory: {run_dir}')
+        print(shlex.join(launch.argv))
+        return OK
+
+    (DATA / 'locks').mkdir(parents=True, exist_ok=True)
+    lock = (DATA / 'locks' / f'{args.project}.lock').open('w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f'bin/run: another run for {args.project} is active', file=sys.stderr)
+        return LOCKED
+
+    run_dir.mkdir(parents=True)
+    (run_dir / 'prompt.md').write_text(prompt)
+    if hasattr(agent, 'prepare'):
+        agent.prepare(agent_run)  # anything the agent needs in place first, e.g. its config
+    env = os.environ | launch.env | {'CORAL_RUN_DIR': str(run_dir), 'CORAL_UNATTENDED': '1'}
+    gh_config = Path.home() / '.config' / 'coral' / 'gh'
+    if gh_config.is_dir():
+        env['GH_CONFIG_DIR'] = str(gh_config)
+
+    exit_code: int | None
+    with (run_dir / 'transcript.jsonl').open('w') as out, (run_dir / 'agent.log').open('w') as err:
+        try:
+            exit_code = subprocess.run(
+                launch.argv,
+                cwd=launch.cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                timeout=args.timeout * 60,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            exit_code = None
+        except KeyboardInterrupt:
+            exit_code = 130
+    ended = dt.datetime.now().astimezone()
+
+    summary_file = run_dir / 'summary.md'
+    summary = read_summary(summary_file.read_text()) if summary_file.exists() else None
+    transcript = (run_dir / 'transcript.jsonl').read_text(errors='replace').splitlines()
+    usage = agent.usage(transcript, agent_run)
+    status, reason = outcome(summary, exit_code, usage.pop('error', False))
+    entry = {
+        'id': run_id,
+        'kind': 'task',
+        'task': args.task,
+        'project': args.project,
+        'started': started.isoformat(timespec='seconds'),
+        'ended': ended.isoformat(timespec='seconds'),
+        'duration_s': round((ended - started).total_seconds()),
+        'status': status,
+        'reason': reason,
+        'links': (summary or {}).get('links', []),
+        'note': args.note,
+        'coral': coral_version(),
+        'agent': agent.NAME,
+        **usage,
+    }
+    append_ledger(entry, DATA / 'ledger.jsonl')
+    audit(run_dir, agent.NAME)
+
+    cost = f'${entry["cost_usd"]:.2f}' if entry['cost_usd'] is not None else 'cost unknown'
+    line = f'{args.task} {args.project}: {status}' + (f' ({reason})' if reason else '')
+    print(f'{line}, {cost}, {entry["duration_s"] // 60} min. {run_dir}/summary.md')
+    if status in ('failed', 'needs-person'):
+        notify(line)
+    post_run(entry, run_dir)
+    return FAILED if status == 'failed' else OK
+
+
+if __name__ == '__main__':
+    sys.exit(main())

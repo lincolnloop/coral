@@ -1,0 +1,21 @@
+# Commands an unattended coral run must never run, whatever the sandbox allows: the "never" list
+# in docs/boundaries.md, as Codex execpolicy rules. A rule matches the start of a command.
+# Check one with: codex execpolicy check -r agents/codex/coral.rules gh pr merge 12
+
+# A person merges, reviews and approves.
+prefix_rule(pattern = ["gh", "pr", ["merge", "review"]], decision = "forbidden", justification = "a person merges and reviews")
+
+# Nothing on GitHub is deleted, transferred or reconfigured.
+prefix_rule(pattern = ["gh", "issue", ["delete", "transfer"]], decision = "forbidden", justification = "coral never deletes or transfers")
+prefix_rule(pattern = ["gh", "repo", ["delete", "edit", "rename", "archive"]], decision = "forbidden", justification = "coral changes no repository settings")
+prefix_rule(pattern = ["gh", "label", ["create", "edit", "delete", "clone"]], decision = "forbidden", justification = "a person manages labels")
+prefix_rule(pattern = ["gh", ["secret", "variable", "release", "ruleset"]], decision = "forbidden", justification = "coral changes no settings, secrets or releases")
+prefix_rule(pattern = ["gh", "api", ["-X", "--method"], ["DELETE", "delete"]], decision = "forbidden", justification = "coral never deletes")
+prefix_rule(pattern = ["gh", "api", ["--method=DELETE", "-XDELETE"]], decision = "forbidden", justification = "coral never deletes")
+
+# History is never rewritten.
+prefix_rule(pattern = ["git", "push", ["--force", "-f", "--force-with-lease", "--mirror", "--delete"]], decision = "forbidden", justification = "coral never force-pushes or deletes branches")
+
+# Credentials stay out of reach.
+prefix_rule(pattern = ["gh", "auth", ["login", "logout", "token", "refresh", "setup-git", "switch"]], decision = "forbidden", justification = "coral never logs in, out, or reads a token")
+prefix_rule(pattern = ["secret-tool"], decision = "forbidden", justification = "coral reads no stored secrets")

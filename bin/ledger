@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""What coral's runs cost, and what building its helpers cost.
+
+    bin/ledger report [--by task|project|month|status|kind] [--since YYYY-MM-DD]
+                      [--task T] [--project P]
+    bin/ledger add --kind build|manual --note TEXT [--cost USD] [--minutes N]
+                   [--task T] [--project P]
+
+The ledger is <data>/ledger.jsonl (CORAL_DATA, or .data/ here), one line per run, written by
+bin/run. `add` records what bin/run can't see: the cost of a session spent building or changing a
+helper or a task (`--kind build`; the agent's own cost report gives it), or a run done by hand
+(`--kind manual`). `--minutes` is a person's time, for weighing a helper's cost against what it
+saves.
+"""
+
+import argparse
+import datetime as dt
+import json
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import coral_env
+
+ROOT = Path(__file__).resolve().parent.parent
+coral_env.load_env()
+
+
+LEDGER = coral_env.data_dir() / 'ledger.jsonl'
+
+
+def read(ledger: Path) -> list[dict[str, Any]]:
+    entries = []
+    if ledger.exists():
+        for line in ledger.read_text().splitlines():
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict) and entry.get('started'):
+                entries.append(entry)
+    return entries
+
+
+def group_key(entry: dict[str, Any], by: str) -> str:
+    if by == 'month':
+        return str(entry['started'])[:7]
+    return str(entry.get(by) or '-')
+
+
+def report(entries: list[dict[str, Any]], by: str) -> list[str]:
+    """A table: runs, what they cost in all and on average, time, and how they ended."""
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for entry in entries:
+        groups[group_key(entry, by)].append(entry)
+    rows = [(by, 'runs', 'cost', 'avg cost', 'avg min', 'person min', 'statuses')]
+    total_cost = 0.0
+    for key in sorted(groups):
+        items = groups[key]
+        costs = [e['cost_usd'] for e in items if isinstance(e.get('cost_usd'), (int, float))]
+        durations = [e['duration_s'] for e in items if isinstance(e.get('duration_s'), int)]
+        person = sum(e.get('minutes') or 0 for e in items)
+        statuses: dict[str, int] = defaultdict(int)
+        for e in items:
+            statuses[e.get('status') or e.get('kind') or '-'] += 1
+        total_cost += sum(costs)
+        rows.append(
+            (
+                key,
+                str(len(items)),
+                f'${sum(costs):.2f}' if costs else '-',
+                f'${sum(costs) / len(costs):.2f}' if costs else '-',
+                f'{sum(durations) / len(durations) / 60:.1f}' if durations else '-',
+                str(person) if person else '-',
+                ', '.join(f'{n} {s}' for s, n in sorted(statuses.items())),
+            )
+        )
+    rows.append(('total', str(len(entries)), f'${total_cost:.2f}', '', '', '', ''))
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    return ['  '.join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="coral's costs")
+    commands = parser.add_subparsers(dest='command', required=True)
+    show = commands.add_parser('report', help='totals, grouped')
+    show.add_argument(
+        '--by', choices=('task', 'project', 'month', 'status', 'kind'), default='task'
+    )
+    show.add_argument('--since', type=dt.date.fromisoformat)
+    show.add_argument('--task')
+    show.add_argument('--project')
+    add = commands.add_parser('add', help='record a session bin/run did not run')
+    add.add_argument('--kind', choices=('build', 'manual'), required=True)
+    add.add_argument('--note', required=True, help='what it was for')
+    add.add_argument('--cost', type=float, help='in US dollars')
+    add.add_argument('--minutes', type=int, help="a person's time, in minutes")
+    add.add_argument('--task')
+    add.add_argument('--project')
+    args = parser.parse_args(argv)
+
+    if args.command == 'add':
+        if args.cost is not None and args.cost < 0 or args.minutes is not None and args.minutes < 0:
+            parser.error('--cost and --minutes are not negative')
+        now = dt.datetime.now().astimezone().isoformat(timespec='seconds')
+        entry = {
+            'id': f'{now[:19].replace(":", "")}-{args.kind}',
+            'kind': args.kind,
+            'task': args.task,
+            'project': args.project,
+            'started': now,
+            'status': args.kind,
+            'note': args.note,
+            'cost_usd': args.cost,
+            'minutes': args.minutes,
+        }
+        LEDGER.parent.mkdir(parents=True, exist_ok=True)
+        with LEDGER.open('a') as out:
+            out.write(json.dumps(entry) + '\n')
+        return 0
+
+    entries = read(LEDGER)
+    if args.since:
+        entries = [e for e in entries if str(e['started'])[:10] >= args.since.isoformat()]
+    if args.task:
+        entries = [e for e in entries if e.get('task') == args.task]
+    if args.project:
+        entries = [e for e in entries if e.get('project') == args.project]
+    if not entries:
+        print('No runs recorded.')
+        return 0
+    print('\n'.join(report(entries, args.by)))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

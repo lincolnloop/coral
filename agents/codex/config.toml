@@ -1,0 +1,17 @@
+# Codex's settings for an unattended coral run. bin/run copies this file, and coral.rules, into
+# Codex's home for coral (CODEX_HOME, ~/.config/coral/codex/) before every run: change them here,
+# not there. README.md says how they implement the policy in docs/boundaries.md.
+
+# Nobody is there to approve anything: what the sandbox and coral.rules don't allow is refused.
+approval_policy = "never"
+
+# Commands run in a sandbox that can write only in the workspace (the data directory); everything
+# else, coral's own files and the project files included, is read-only.
+sandbox_mode = "workspace-write"
+
+[sandbox_workspace_write]
+# gh, git and the projects' package managers need the network.
+network_access = true
+# Not even the system's temporary directory: the run's own is <data>/tmp, through TMPDIR.
+exclude_slash_tmp = true
+exclude_tmpdir_env_var = true

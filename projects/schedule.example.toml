@@ -1,0 +1,51 @@
+# When each task runs, for each project. Copy this file to schedule.toml, beside your project
+# files (CORAL_PROJECTS, or projects/), and change it to suit.
+#
+# `bin/run-due` reads it: run it every 15 minutes or so (docs/running.md), and it runs each task
+# whose time has come and that hasn't run since, one at a time. A run missed while the machine was
+# off runs once, the next time `bin/run-due` runs; it isn't repeated for every time it missed.
+#
+# `when` is one of, in local time:
+#   'daily HH:MM'          every day
+#   'weekdays HH:MM'       Monday to Friday
+#   '<day> HH:MM'          once a week: mon, tue, wed, thu, fri, sat or sun
+#   'monthly D HH:MM'      once a month, on day D (1 to 28)
+#
+# `note` is optional, and passed to the agent with the task, as `bin/run --note` does.
+# `enabled = false` keeps an entry without running it.
+
+[[run]]
+project = 'example-app'
+task = 'dependency-assessment'
+when = 'daily 06:00'
+
+[[run]]
+project = 'example-app'
+task = 'dependency-upgrades'
+when = 'daily 07:00'
+
+[[run]]
+project = 'example-app'
+task = 'dependency-major-upgrades'
+when = 'daily 07:30'
+
+[[run]]
+project = 'example-app'
+task = 'dependency-report'
+when = 'monthly 2 06:00'
+
+[[run]]
+project = 'example-app'
+task = 'sentry-triage'
+when = 'mon 08:00'
+
+[[run]]
+project = 'example-app'
+task = 'sentry-investigation'
+when = 'daily 09:00'
+
+[[run]]
+project = 'example-app'
+task = 'sentry-fixes'
+when = 'daily 09:30'
+enabled = false
