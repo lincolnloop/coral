@@ -24,7 +24,8 @@ to know that it can't easily find out for itself; leave out what it can.
 
 - Command: `make test`
 - Tests run here: yes, with docker compose (`guides/running-tests.md`). The compose file names
-  its volumes after `COMPOSE_PROJECT_NAME`.
+  its volumes after `COMPOSE_PROJECT_NAME`, and the tests reach the database and Redis by
+  service name, so they run with no ports published.
 - CI: CircleCI (`.circleci/config.yml`) runs the tests and the front-end build on every pull
   request.
 
