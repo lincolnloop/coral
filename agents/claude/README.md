@@ -34,6 +34,14 @@ reviewing, deleting and transferring, force-pushing, `gh secret`, `gh variable`,
 `gh label create` and `delete`, `gh release`, logging in and out and reading tokens, reading
 `~/.config/coral/`, and editing coral's tasks, guides, helpers, `AGENTS.md` and permissions.
 
+## Preview runs
+
+`bin/run --preview` adds deny rules for the commands that change GitHub (`coral_env.GITHUB_WRITES`:
+`git push`, `gh issue create`, `gh pr comment` and the rest), which win over the allowlist.
+Tested: `gh issue create` and `git push` were refused, and `gh issue list` ran. `gh api` stays
+allowed, since a GraphQL query and a mutation look alike, so a write through it is caught only by
+the audit.
+
 ## Where it falls short
 
 - **The allowlisted tools run code.** `python3`, `make`, `npm` and `docker` can do anything the

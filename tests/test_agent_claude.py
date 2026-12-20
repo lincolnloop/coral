@@ -212,5 +212,20 @@ class Rules(unittest.TestCase):
         self.assertEqual(rules[-2:], [f'Edit(/{DATA}/**)', f'Write(/{DATA}/**)'])
 
 
+class Preview(unittest.TestCase):
+    def test_github_writes_are_denied(self) -> None:
+        run = coral_env.AgentRun(
+            prompt='Do it.', root=coral_env.ROOT, data=DATA, projects=PROJECTS, preview=True
+        )
+        argv = claude.launch(run).argv
+        for rule in ('Bash(git push)', 'Bash(git push *)', 'Bash(gh pr create *)'):
+            self.assertIn(rule, argv)
+        denied = argv.index('Bash(git push)')
+        self.assertEqual(argv[denied - 1], '--disallowedTools')
+
+    def test_only_in_a_preview(self) -> None:
+        self.assertNotIn('Bash(git push *)', claude.launch(RUN).argv)
+
+
 if __name__ == '__main__':
     unittest.main()

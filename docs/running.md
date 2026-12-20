@@ -18,6 +18,28 @@ The run is unattended (the agent asks nothing), recorded in the data directory (
 `CORAL_DATA`), and prints its status, cost and the summary's path. This is the way to try a task,
 or a change to one. `--dry-run` shows the prompt and command without running anything.
 
+## Previewing a task
+
+```sh
+bin/run dependency-assessment example-app --preview
+```
+
+A preview runs the task against the real project, reading everything a run reads, but changes
+nothing on GitHub: each issue, pull request, comment or discussion it would post is written to
+the run directory instead, and the summary lists what it would have done, with the file for
+each. The scheduled runs carry on as before. Use it to polish what a task writes: edit the task,
+preview again, and compare.
+
+- It works even when the work is already published: the month's report is written again, not
+  skipped.
+- A task that changes code leaves its diff, `changes.diff`, and no branch.
+- The agent's GitHub write commands are refused. A write through `gh api` can't always be told
+  from a read, so the prompt asks for none, and if the audit finds one all the same, `bin/run`
+  says so and notifies.
+- The run directory's name ends in `-preview`, and its ledger line is kind `preview`: counted in
+  the costs (`bin/ledger report --by kind`), never as the task having run, so `bin/run-due`
+  still runs it on time.
+
 ## By hand, in conversation
 
 Start your agent (Claude Code, or any other) in the coral directory and ask:

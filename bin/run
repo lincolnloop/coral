@@ -2,7 +2,7 @@
 """Run one coral task for one project, unattended, and record it.
 
     bin/run <task> <project> [--note TEXT] [--agent NAME] [--model MODEL] [--timeout MINUTES]
-            [--dry-run]
+            [--preview] [--dry-run]
 
 Makes the run's directory, <data>/runs/<YYYY-MM>/<run id>/, starts the agent (CORAL_AGENT, by
 default Claude Code) unattended, with a short prompt that points at AGENTS.md, the project file
@@ -12,6 +12,12 @@ bin/run reads the status and links from the summary the agent wrote, and the cos
 and time from the transcript, and appends one line to <data>/ledger.jsonl. Then bin/audit writes
 the run's audit.json: what the agent did, for checking the guardrails held.
 Runs for one project never overlap: a second one is refused while the first holds the lock.
+
+--preview runs the task against the real project but changes nothing on GitHub: what it would
+post is written to the run directory instead, for a person to review while a task is being
+written or polished. The agent's GitHub write commands are refused; its ledger line is kind
+`preview`, which bin/run-due doesn't count as the task having run; and if the audit finds a
+change on GitHub all the same, bin/run says so and notifies.
 
 Exit status: 0 when the run ended done, nothing-to-do or needs-person; 1 when it failed; 2 for a
 usage error; 75 when another run for the project holds the lock.
@@ -68,10 +74,26 @@ You are running a coral task, unattended: nobody is there to answer questions.
 - Run directory: {run_dir}
 - Data directory: {data}
 - Coral directory: {root}
-{note}
+{note}{preview}
 Read {root}/AGENTS.md first: its rules hold for every run. Then read the project file and the
 task, and do the task. Finish, on every path, by writing summary.md in the run directory, as
 AGENTS.md says.
+"""
+
+PREVIEW = """
+This is a preview run: a person will review what the task would publish, before it ever does.
+Do the task as usual, reading everything it says, but change nothing on GitHub: no issue, pull
+request, comment, discussion, label or push, and no edit, close or reopen. Commands that would
+are refused.
+- Where the task posts or changes something, write the body to the run directory instead, named
+  for what it is (issue-body.md, pr-body.md, comment.md, discussion.md).
+- Where the task would stop because its work is already published (this month's issue or report
+  exists), write what it would publish all the same.
+- A task that changes code makes its branch and commits as usual, saves `git diff` against the
+  main branch to the run directory as changes.diff, then checks out the main branch and deletes
+  its branch.
+- summary.md gives the status the run would have ended with and an empty links line, then lists
+  what the run would have done, each with the file in the run directory that holds it.
 """
 
 
@@ -180,6 +202,14 @@ def audit(run_dir: Path, agent: str) -> None:
         print(f'bin/run: no audit.json: bin/audit exited {code}', file=sys.stderr)
 
 
+def github_writes(run_dir: Path) -> list[str]:
+    """The commands that changed GitHub, from the run's audit.json."""
+    try:
+        return json.loads((run_dir / 'audit.json').read_text()).get('github_writes') or []
+    except (OSError, ValueError):
+        return []
+
+
 def post_run(entry: dict[str, Any], run_dir: Path) -> None:
     """Hand the ledger line to CORAL_POST_RUN. Whatever the hook does, the run is already
     recorded, so a hook that fails is reported, never raised."""
@@ -211,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--agent', default=coral_env.agent_name(), help='one of agents/')
     parser.add_argument('--model', default=os.environ.get('CORAL_MODEL'))
     parser.add_argument('--timeout', type=int, default=120, help='minutes (default 120)')
+    parser.add_argument(
+        '--preview', action='store_true', help='change nothing on GitHub: write it all locally'
+    )
     parser.add_argument('--dry-run', action='store_true', help='print what would run, and stop')
     args = parser.parse_args(argv)
 
@@ -228,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
 
     started = dt.datetime.now().astimezone()
     run_id = f'{started:%Y%m%d-%H%M%S}-{args.task}-{args.project}'
+    run_id += '-preview' if args.preview else ''
     run_dir = DATA / 'runs' / f'{started:%Y-%m}' / run_id
     note = f'- Note from whoever started the run: {args.note}\n' if args.note else ''
     prompt = PROMPT.format(
@@ -237,8 +271,9 @@ def main(argv: list[str] | None = None) -> int:
         data=DATA,
         root=ROOT,
         note=note,
+        preview=PREVIEW if args.preview else '',
     )
-    agent_run = coral_env.agent_run(prompt, args.model, DATA, PROJECTS)
+    agent_run = coral_env.agent_run(prompt, args.model, DATA, PROJECTS, args.preview)
     try:
         launch = agent.launch(agent_run)
     except ValueError as error:
@@ -291,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
     status, reason = outcome(summary, exit_code, usage.pop('error', False))
     entry = {
         'id': run_id,
-        'kind': 'task',
+        'kind': 'preview' if args.preview else 'task',
         'task': args.task,
         'project': args.project,
         'started': started.isoformat(timespec='seconds'),
@@ -313,6 +348,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f'{line}, {cost}, {entry["duration_s"] // 60} min. {run_dir}/summary.md')
     if status in ('failed', 'needs-person'):
         notify(line)
+    if args.preview and github_writes(run_dir):
+        warning = (
+            f'{args.task} {args.project}: the preview changed GitHub; see {run_dir}/audit.json'
+        )
+        print(f'bin/run: {warning}', file=sys.stderr)
+        notify(warning)
     post_run(entry, run_dir)
     return FAILED if status == 'failed' else OK
 

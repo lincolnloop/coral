@@ -145,5 +145,18 @@ class Directories(unittest.TestCase):
         )
 
 
+class GitHubWrites(unittest.TestCase):
+    def test_writes_are_listed_and_reads_are_not(self) -> None:
+        writes = coral_env.GITHUB_WRITES
+        for words in (('git', 'push'), ('gh', 'issue', 'comment'), ('gh', 'pr', 'create')):
+            self.assertIn(words, writes)
+        for words in (('gh', 'issue', 'list'), ('gh', 'pr', 'view'), ('gh', 'api')):
+            self.assertNotIn(words, writes)
+
+    def test_a_preview_run(self) -> None:
+        self.assertTrue(coral_env.agent_run('Do it.', preview=True).preview)
+        self.assertFalse(coral_env.agent_run('Do it.').preview)
+
+
 if __name__ == '__main__':
     unittest.main()

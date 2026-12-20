@@ -132,6 +132,31 @@ class FullRun(unittest.TestCase):
     """bin/run with a stand-in for claude: the ledger line, then audit.json, then the hook."""
 
     def test_records_audits_and_hands_on(self, err: io.StringIO, out: io.StringIO) -> None:
+        data, tmp = self.full_run([])
+        [line] = (data / 'ledger.jsonl').read_text().splitlines()
+        entry = json.loads(line)
+        self.assertEqual(entry['kind'], 'task')
+        self.assertEqual(entry['status'], 'done')
+        self.assertEqual(entry['cost_usd'], 0.5)
+        self.assertEqual(entry['agent'], 'claude')
+        self.assertEqual(entry['agent_version'], '9.9.9')
+        [run_dir] = (data / 'runs').glob('*/*')
+        written = json.loads((run_dir / 'audit.json').read_text())
+        self.assertEqual(written['environment']['version'], '9.9.9')
+        self.assertEqual(written['github_writes'], ['gh pr create -t x'])
+        self.assertEqual((tmp / 'hook-saw-audit').read_text(), 'True')
+        self.assertNotIn('changed GitHub', err.getvalue())
+
+    def test_a_preview_that_changed_github_says_so(
+        self, err: io.StringIO, out: io.StringIO
+    ) -> None:
+        data, _ = self.full_run(['--preview'])
+        entry = json.loads((data / 'ledger.jsonl').read_text())
+        self.assertEqual(entry['kind'], 'preview')
+        self.assertTrue(entry['id'].endswith('-preview'))
+        self.assertIn('the preview changed GitHub', err.getvalue())
+
+    def full_run(self, extra: list[str]) -> tuple[Path, Path]:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         tmp = Path(directory.name)
@@ -152,20 +177,9 @@ class FullRun(unittest.TestCase):
             'CORAL_POST_RUN': f'{sys.executable} -I {hook}',
         }
         with mock.patch.object(run, 'DATA', data), mock.patch.dict('os.environ', env):
-            code = run.main(['sentry-triage', 'example-app'])
-        self.assertEqual(code, run.OK, err.getvalue())
-
-        [line] = (data / 'ledger.jsonl').read_text().splitlines()
-        entry = json.loads(line)
-        self.assertEqual(entry['status'], 'done')
-        self.assertEqual(entry['cost_usd'], 0.5)
-        self.assertEqual(entry['agent'], 'claude')
-        self.assertEqual(entry['agent_version'], '9.9.9')
-        [run_dir] = (data / 'runs').glob('*/*')
-        written = json.loads((run_dir / 'audit.json').read_text())
-        self.assertEqual(written['environment']['version'], '9.9.9')
-        self.assertEqual(written['github_writes'], ['gh pr create -t x'])
-        self.assertEqual((tmp / 'hook-saw-audit').read_text(), 'True')
+            code = run.main(['sentry-triage', 'example-app', *extra])
+        self.assertEqual(code, run.OK)
+        return data, tmp
 
 
 @mock.patch('sys.stdout', new_callable=io.StringIO)
@@ -179,6 +193,13 @@ class Main(unittest.TestCase):
         self.assertEqual(run.main(['sentry-triage', 'example-app', '--dry-run']), run.OK)
         self.assertIn('agent: claude', out.getvalue())
         self.assertIn(f'Task: {run.ROOT}/tasks/sentry-triage.md', out.getvalue())
+
+    def test_dry_run_preview(self, err: io.StringIO, out: io.StringIO) -> None:
+        self.assertEqual(run.main(['sentry-triage', 'example-app', '--dry-run', '--preview']), 0)
+        printed = out.getvalue()
+        self.assertIn('-sentry-triage-example-app-preview\n', printed)
+        self.assertIn('This is a preview run', printed)
+        self.assertIn("'Bash(gh pr create *)'", printed)
 
     def test_unknown_agent(self, err: io.StringIO, out: io.StringIO) -> None:
         args = ['sentry-triage', 'example-app', '--dry-run', '--agent', 'nope']

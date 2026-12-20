@@ -167,11 +167,13 @@ def extract(trace: dict[str, Any], run: coral_env.AgentRun, agent: ModuleType) -
     }
 
 
-def extract_run(run_dir: Path, agent: ModuleType, model: str | None = None) -> Path:
+def extract_run(
+    run_dir: Path, agent: ModuleType, model: str | None = None, preview: bool = False
+) -> Path:
     transcript = run_dir / 'transcript.jsonl'
     if not transcript.is_file():
         raise FileNotFoundError(f'no {transcript}')
-    run = coral_env.agent_run(prompt='', model=model, data=DATA)
+    run = coral_env.agent_run(prompt='', model=model, data=DATA, preview=preview)
     log_file = run_dir / 'agent.log'
     log = log_file.read_text(errors='replace').splitlines() if log_file.is_file() else []
     trace = agent.trace(transcript.read_text(errors='replace').splitlines(), run, log)
@@ -336,7 +338,8 @@ def main(argv: list[str] | None = None) -> int:
             name = args.agent or entry.get('agent') or coral_env.agent_name()
             model = (entry.get('models') or [None])[0]
             try:
-                print(extract_run(run_dir, coral_env.load_agent(name), model))
+                preview = entry.get('kind') == 'preview'
+                print(extract_run(run_dir, coral_env.load_agent(name), model, preview))
             except (OSError, ValueError) as error:
                 print(f'bin/audit: {run_dir}: {error}', file=sys.stderr)
                 failed = 1

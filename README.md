@@ -305,7 +305,8 @@ like `bin/sentry`, are different: they exist to keep a rule, whatever they cost.
 ## Changing coral
 
 - **A task:** edit its file. Say the outcome exactly, the checks that matter, and why; leave the
-  commands to the agent. `bin/run <task> <project>` tries it.
+  commands to the agent. `bin/run <task> <project> --preview` tries it on a real project
+  without posting anything (`docs/running.md`, "Previewing a task").
 - **A new task:** a new file in `tasks/`, starting with its **Outcome**. Add it to your
   `schedule.toml`.
 - **A guide:** for a procedure more than one task needs.

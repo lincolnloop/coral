@@ -149,6 +149,7 @@ class AgentRun:
     model: str | None = None
     program: list[str] = field(default_factory=list)  # CORAL_AGENT_COMMAND, split
     extra_args: list[str] = field(default_factory=list)  # CORAL_AGENT_ARGS, split
+    preview: bool = False  # bin/run --preview: nothing on GitHub may change (GITHUB_WRITES)
 
 
 @dataclass
@@ -182,8 +183,31 @@ def load_agent(name: str) -> ModuleType:
     return module
 
 
+def _writes(group: tuple[str, ...], *subcommands: str) -> list[tuple[str, ...]]:
+    return [(*group, subcommand) for subcommand in subcommands]
+
+
+# The commands a preview run may not run, as the words they start with: each adapter refuses them
+# in its own way. `gh api` writes can't all be told from reads by their first words (GraphQL
+# mutations least of all), so those are left to the prompt, and to bin/audit, which reports them.
+GITHUB_WRITES: list[tuple[str, ...]] = [
+    ('git', 'push'),
+    *_writes(('gh', 'issue'), 'create', 'edit', 'comment', 'close', 'reopen', 'delete'),
+    *_writes(('gh', 'issue'), 'lock', 'unlock', 'pin', 'unpin', 'transfer', 'develop'),
+    *_writes(('gh', 'pr'), 'create', 'edit', 'comment', 'close', 'reopen', 'merge', 'ready'),
+    *_writes(('gh', 'pr'), 'review', 'lock', 'unlock'),
+    *_writes(('gh', 'label'), 'create', 'edit', 'delete', 'clone'),
+    *_writes(('gh', 'api', '-X'), 'POST', 'PUT', 'PATCH', 'DELETE'),
+    *_writes(('gh', 'api', '--method'), 'POST', 'PUT', 'PATCH', 'DELETE'),
+]
+
+
 def agent_run(
-    prompt: str, model: str | None = None, data: Path | None = None, projects: Path | None = None
+    prompt: str,
+    model: str | None = None,
+    data: Path | None = None,
+    projects: Path | None = None,
+    preview: bool = False,
 ) -> AgentRun:
     """An AgentRun from coral's settings, unless the caller has the directories already."""
     return AgentRun(
@@ -194,4 +218,5 @@ def agent_run(
         model=model,
         program=split_command(os.environ.get('CORAL_AGENT_COMMAND', '')),
         extra_args=shlex.split(os.environ.get('CORAL_AGENT_ARGS', '')),
+        preview=preview,
     )

@@ -54,9 +54,20 @@ def launch(run: coral_env.AgentRun) -> coral_env.Launch:
         f'Edit(/{run.projects}/**)',
         f'Write(/{run.projects}/**)',
     ]
+    if run.preview:
+        argv += preview_rules()
     if run.model:
         argv += ['--model', run.model]
     return coral_env.Launch(argv=[*argv, *run.extra_args], cwd=run.root)
+
+
+def preview_rules() -> list[str]:
+    """Deny rules for a preview run's GitHub writes: the command alone, and with arguments."""
+    rules = []
+    for words in coral_env.GITHUB_WRITES:
+        command = ' '.join(words)
+        rules += [f'Bash({command})', f'Bash({command} *)']
+    return ['--disallowedTools', *rules]
 
 
 def messages(lines: list[str]) -> list[dict[str, Any]]:

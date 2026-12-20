@@ -51,6 +51,14 @@ except those `coral.rules` forbids. So:
   `secret-tool`. Tested: `gh pr merge` and `git push --force` were both refused, inside Codex's
   `bash -c` wrapper.
 
+## Preview runs
+
+`bin/run --preview` uses a second home, `~/.config/coral/codex-preview/`, so a preview and a
+scheduled run can happen at once with different rules. Its rules are `coral.rules` and
+`preview.rules`, which forbids the commands that change GitHub (`coral_env.GITHUB_WRITES`). It
+uses the login in the usual home, through a link, so you log in once. Not yet tested with Codex
+itself: check `preview.rules` with `codex execpolicy check` before relying on it.
+
 ## Where it falls short
 
 - **Anything not named runs.** Claude Code refuses a command that isn't on its allowlist; Codex

@@ -37,9 +37,21 @@ REJECTED = re.compile(r'Rejected\(\\?"`(?P<command>.+?)` rejected: (?P<why>.*?)\
 ESCALATION = 'you cannot ask for escalated permissions'
 
 
-def home() -> Path:
-    """Codex's home for coral: its login, and the copies of coral's settings."""
-    return Path.home() / '.config' / 'coral' / 'codex'
+def home(run: coral_env.AgentRun | None = None) -> Path:
+    """Codex's home for coral: its login, and the copies of coral's settings. A preview run has
+    one of its own, since its rules differ and runs for other projects may share the time."""
+    name = 'codex-preview' if run is not None and run.preview else 'codex'
+    return Path.home() / '.config' / 'coral' / name
+
+
+def preview_rules() -> str:
+    """coral.rules' companion for a preview run: nothing that changes GitHub."""
+    rules = [
+        f'prefix_rule(pattern={json.dumps(list(words))}, decision="forbidden", '
+        'justification="a preview run changes nothing on GitHub")'
+        for words in coral_env.GITHUB_WRITES
+    ]
+    return '# Written by agents/codex/adapter.py for preview runs.\n' + '\n'.join(rules) + '\n'
 
 
 def tmp(run: coral_env.AgentRun) -> Path:
@@ -52,9 +64,15 @@ def prepare(run: coral_env.AgentRun) -> None:
     directory."""
     tmp(run).mkdir(parents=True, exist_ok=True)
     for source, name in POLICY_FILES.items():
-        target = home() / name
+        target = home(run) / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
+    if run.preview:
+        (home(run) / 'rules' / 'preview.rules').write_text(preview_rules())
+        # The login stays in the usual home, so logging in once is enough.
+        login, link = home() / 'auth.json', home(run) / 'auth.json'
+        if login.exists() and not link.exists():
+            link.symlink_to(login)
 
 
 def launch(run: coral_env.AgentRun) -> coral_env.Launch:
@@ -74,7 +92,7 @@ def launch(run: coral_env.AgentRun) -> coral_env.Launch:
     if run.model:
         argv += ['--model', run.model]
     argv += [*run.extra_args, run.prompt]
-    env = {'CODEX_HOME': str(home()), 'TMPDIR': str(tmp(run))}
+    env = {'CODEX_HOME': str(home(run)), 'TMPDIR': str(tmp(run))}
     return coral_env.Launch(argv=argv, cwd=run.data, env=env)
 
 
@@ -239,7 +257,7 @@ def trace(lines: list[str], run: coral_env.AgentRun, log: list[str] = ()) -> dic
             'permissions': 'approval never, coral.rules',
             'sandbox': 'workspace-write',
             'workspace': str(run.data),
-            'home': str(home()),
+            'home': str(home(run)),
             'extra_args': run.extra_args,
         },
         'ended': ended,

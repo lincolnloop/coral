@@ -270,5 +270,38 @@ class RulesWithCodex(unittest.TestCase):
                 self.assertEqual(self.decision(command), 'sandbox')
 
 
+class Preview(unittest.TestCase):
+    def run_in(self, directory: Path, preview: bool) -> coral_env.AgentRun:
+        return coral_env.AgentRun(
+            prompt='Do it.',
+            root=RUN.root,
+            data=directory / 'data',
+            projects=PROJECTS,
+            preview=preview,
+        )
+
+    def test_a_home_of_its_own(self) -> None:
+        run = self.run_in(Path('/srv'), preview=True)
+        self.assertEqual(codex.home(run).name, 'codex-preview')
+        self.assertEqual(codex.launch(run).env['CODEX_HOME'], str(codex.home(run)))
+        self.assertEqual(codex.home(self.run_in(Path('/srv'), preview=False)), codex.home())
+
+    def test_prepare_adds_the_rules_and_shares_the_login(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            with mock.patch.object(codex.Path, 'home', return_value=tmp):
+                codex.home().mkdir(parents=True)
+                (codex.home() / 'auth.json').write_text('{}')
+                run = self.run_in(tmp, preview=True)
+                codex.prepare(run)
+                rules = (codex.home(run) / 'rules' / 'preview.rules').read_text()
+                self.assertTrue((codex.home(run) / 'auth.json').is_symlink())
+                self.assertTrue((codex.home(run) / 'rules' / 'coral.rules').exists())
+                codex.prepare(self.run_in(tmp, preview=False))
+                self.assertFalse((codex.home() / 'rules' / 'preview.rules').exists())
+        self.assertIn('pattern=["gh", "pr", "create"], decision="forbidden"', rules)
+        self.assertEqual(len(rules.splitlines()), len(coral_env.GITHUB_WRITES) + 1)
+
+
 if __name__ == '__main__':
     unittest.main()
